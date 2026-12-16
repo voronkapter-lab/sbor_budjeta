@@ -127,17 +127,28 @@ def normalize_record(value):
     return re.sub(r"\s+", " ", text).strip()
 
 
-VACANCY_MARKERS = {
-    "вакансия", "вакантно", "вакантная", "вакантный", "требуется",
-    "подбор", "студент", "стажер", "практикант", "сотрудник",
-    "лаборант", "техник", "инженер", "ассистент", "специалист",
-    "руководитель", "менеджер", "должность", "уборщик", "оператор",
-    "координатор", "администратор", "младший", "старший",
+# Явные маркеры вакансии имеют наивысший приоритет.
+EXPLICIT_VACANCY_MARKERS = {
+    "вакансия", "вакансии", "вакантно", "вакантная", "вакантный",
+    "требуется", "требуются", "подбор", "незанятая", "незанятый",
 }
 
+# Названия должностей и статусов: сами по себе или в сочетании с номером/уточнением
+# относятся к вакансии, но не должны превращать обычное ФИО в вакансию.
+ROLE_MARKERS = {
+    "студент", "студенты", "стажер", "стажерка", "практикант",
+    "сотрудник", "сотрудники", "лаборант", "лаборанты", "техник",
+    "инженер", "ассистент", "специалист", "руководитель", "менеджер",
+    "должность", "уборщик", "оператор", "координатор", "администратор",
+    "исследователь", "аналитик", "эксперт", "консультант", "программист",
+    "разработчик", "младший", "старший",
+}
+
+NAME_WORD_RE = re.compile(r"^[А-Яа-яЁёA-Za-z]+(?:[-'][А-Яа-яЁёA-Za-z]+)*$")
+INITIAL_RE = re.compile(r"^(?:[А-Яа-яЁёA-Za-z]\.?){1,3}$")
 
 def looks_like_person_name(value):
-    """Эвристика для ФИО из двух/трёх слов и распространённых сокращённых форм."""
+    """Распознаёт распространённые ФИО: 2–3 слова, фамилия с инициалами."""
     if not isinstance(value, str):
         return False
     text = re.sub(r"\s+", " ", value.strip())
@@ -146,21 +157,31 @@ def looks_like_person_name(value):
     words = text.split()
     if len(words) not in (2, 3):
         return False
-    if any(word.strip(".,;:").casefold().replace("ё", "е") in VACANCY_MARKERS for word in words):
+    normalized_words = [w.strip(".,;:").casefold().replace("ё", "е") for w in words]
+    if any(w in EXPLICIT_VACANCY_MARKERS or w in ROLE_MARKERS for w in normalized_words):
         return False
-    token = r"(?:[А-Яа-яЁёA-Za-z]+(?:-[А-Яа-яЁёA-Za-z]+)*|[А-Яа-яЁёA-Za-z]\.)"
-    return all(re.fullmatch(token, word) for word in words)
-
+    # Допускаем Иванов Иван, Иванов Иван Иванович, Иванов И.И., Иванов И.
+    valid_tokens = [bool(NAME_WORD_RE.fullmatch(w) or INITIAL_RE.fullmatch(w)) for w in words]
+    if not all(valid_tokens):
+        return False
+    # Не считаем сочетание двух одиночных инициалов полноценной записью ФИО.
+    if all(INITIAL_RE.fullmatch(w) for w in words):
+        return False
+    return True
 
 def suggest_record_type(value):
-    """Автоматическое предположение; все записи в итоге получают один из двух типов."""
+    """Классифицирует запись: явная вакансия → должность → ФИО → вакансия."""
     normalized = normalize_record(value)
     if not normalized:
         return "Вакансия"
     words = re.findall(r"[а-яёa-z]+", normalized)
-    if any(word in VACANCY_MARKERS for word in words):
+    if any(word in EXPLICIT_VACANCY_MARKERS for word in words):
         return "Вакансия"
-    return "Сотрудник" if looks_like_person_name(str(value)) else "Вакансия"
+    if looks_like_person_name(str(value)):
+        return "Сотрудник"
+    if any(word in ROLE_MARKERS for word in words):
+        return "Вакансия"
+    return "Вакансия"
 
 
 def has_user_data(values):
@@ -555,6 +576,7 @@ current_upload_signature = tuple(
 if st.session_state.get("upload_signature") != current_upload_signature:
     st.session_state.projects_for_build = None
     st.session_state.classification_map = {}
+    st.session_state.classification_counts = {}
     st.session_state.analysis_logs = []
     st.session_state.upload_signature = current_upload_signature
 
@@ -562,6 +584,8 @@ if "projects_for_build" not in st.session_state:
     st.session_state.projects_for_build = None
 if "classification_map" not in st.session_state:
     st.session_state.classification_map = {}
+if "classification_counts" not in st.session_state:
+    st.session_state.classification_counts = {}
 if "analysis_logs" not in st.session_state:
     st.session_state.analysis_logs = []
 
@@ -592,9 +616,13 @@ if uploaded_files:
                 raw_name = clean(row[0])
                 key = normalize_record(raw_name)
                 if key not in unique_values:
-                    unique_values[key] = raw_name
+                    unique_values[key] = {"value": raw_name, "count": 0}
+                unique_values[key]["count"] += 1
+        st.session_state.classification_counts = {
+            key: item["count"] for key, item in unique_values.items()
+        }
         st.session_state.classification_map = {
-            key: suggest_record_type(value) for key, value in unique_values.items()
+            key: suggest_record_type(item["value"]) for key, item in unique_values.items()
         }
         st.rerun()
 
@@ -626,8 +654,9 @@ if st.session_state.projects_for_build is not None:
                  if normalize_record(clean(row[0])) == key), None
             )
             display_value = str(raw_value) if raw_value is not None else "(пустое значение ФИО)"
+            occurrence_count = st.session_state.classification_counts.get(key, 0)
             left, right = st.columns([4, 1.4])
-            left.write(display_value)
+            left.write(f"**{display_value}**  ·  {occurrence_count} строк(и)")
             options = ["Вакансия"] if not key else ["Сотрудник", "Вакансия"]
             chosen = right.selectbox(
                 "Тип записи", options,
@@ -641,6 +670,7 @@ if st.session_state.projects_for_build is not None:
         if st.button("↻ Сбросить анализ и загрузить заново", use_container_width=True):
             st.session_state.projects_for_build = None
             st.session_state.classification_map = {}
+            st.session_state.classification_counts = {}
             st.session_state.analysis_logs = []
             st.rerun()
     with col2:
