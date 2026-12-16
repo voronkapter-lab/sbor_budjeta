@@ -169,19 +169,23 @@ def looks_like_person_name(value):
         return False
     return True
 
-def suggest_record_type(value):
-    """Классифицирует запись: явная вакансия → должность → ФИО → вакансия."""
+def classify_record(value):
+    """Возвращает предполагаемый тип и признак необходимости ручной проверки."""
     normalized = normalize_record(value)
     if not normalized:
-        return "Вакансия"
+        return "Вакансия", True
     words = re.findall(r"[а-яёa-z]+", normalized)
     if any(word in EXPLICIT_VACANCY_MARKERS for word in words):
-        return "Вакансия"
+        return "Вакансия", False
     if looks_like_person_name(str(value)):
-        return "Сотрудник"
+        return "Сотрудник", False
     if any(word in ROLE_MARKERS for word in words):
-        return "Вакансия"
-    return "Вакансия"
+        return "Вакансия", False
+    return "Вакансия", True
+
+
+def suggest_record_type(value):
+    return classify_record(value)[0]
 
 
 def has_user_data(values):
@@ -473,10 +477,10 @@ def build_output(projects, logs):
         team_rows.extend(project["team"])
         purchase_rows.extend(project["purchases"])
 
-    # Классификация передаётся из интерфейса и уже добавлена в последний столбец Команды.
-    # Формируем своды по подтверждённым типам.
-    employee_months = defaultdict(lambda: [0.0] * 12)
-    employee_names = {}
+    # Своды сохраняют все исходные столбцы листа «Команда».
+    # Для сотрудников числовые показатели суммируются между проектами,
+    # текстовые поля объединяются через «; » без потери уникальных значений.
+    employee_groups = defaultdict(list)
     vacancy_rows = []
 
     for row in team_rows:
@@ -485,32 +489,55 @@ def build_output(projects, logs):
         if record_type == "Сотрудник":
             key = normalize_record(name)
             if not key:
-                # Пустое поле ФИО не может быть сотрудником; оставляем в вакансиях.
                 record_type = "Вакансия"
                 row[22] = record_type
             else:
-                employee_names.setdefault(key, name)
-                for month_idx, value in enumerate(row[4:16]):
-                    number = to_number(value)
-                    if number is not None:
-                        employee_months[key][month_idx] += number
+                employee_groups[key].append(row)
         if record_type == "Вакансия":
-            vacancy_rows.append([
-                name, row[1], row[2], row[3], *row[4:16],
-                sum(to_number(v) or 0.0 for v in row[4:16]),
-                row[18], row[19], row[20], row[21]
-            ])
+            month_total = sum(to_number(v) or 0.0 for v in row[4:16])
+            vacancy_rows.append(list(row) + [month_total])
+
+    def joined_unique(values):
+        result = []
+        seen = set()
+        for value in values:
+            value = clean(value)
+            if value is None:
+                continue
+            marker = str(value).strip().casefold()
+            if marker not in seen:
+                seen.add(marker)
+                result.append(str(value).strip())
+        return "; ".join(result) if result else None
 
     team_summary_rows = []
-    for key, months in sorted(employee_months.items(), key=lambda item: employee_names[item[0]].casefold()):
-        team_summary_rows.append([employee_names[key], *months, sum(months)])
+    for key, grouped_rows in sorted(
+        employee_groups.items(),
+        key=lambda item: str(clean(item[1][0][0]) or "").casefold()
+    ):
+        # Начинаем с полного набора исходных столбцов.
+        summary = [None] * len(TEAM_HEADERS)
+        summary[0] = clean(grouped_rows[0][0])
+        # Числовые показатели, включая месяцы и годовые трудозатраты,
+        # суммируются по всем проектам сотрудника.
+        numeric_columns = [2, 3, *range(4, 16), 16, 17]
+        for col_idx in numeric_columns:
+            values = [to_number(r[col_idx]) for r in grouped_rows if col_idx < len(r)]
+            valid = [v for v in values if v is not None]
+            summary[col_idx] = sum(valid) if valid else None
+        # Все остальные исходные поля сохраняются: разные роли, проекты,
+        # файлы и названия проектов перечисляются через «; ».
+        for col_idx in range(1, len(TEAM_HEADERS)):
+            if col_idx in numeric_columns or col_idx == 0:
+                continue
+            summary[col_idx] = joined_unique(
+                r[col_idx] for r in grouped_rows if col_idx < len(r)
+            )
+        year_total = sum(to_number(v) or 0.0 for v in summary[4:16])
+        team_summary_rows.append(summary + [year_total])
 
-    vacancy_headers = [
-        "Вакансия / запись", "Роль", "Доля ставки", "Рабочих дней в месяце",
-        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
-        "Итого за год", "Project_ID", "Filename", "Тип проекта", "Название проекта"
-    ]
-    team_summary_headers = ["ФИО", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "Итого за год"]
+    team_summary_headers = TEAM_HEADERS + ["Итого за год"]
+    vacancy_headers = TEAM_HEADERS + ["Итого за год"]
 
     output = Workbook()
     output.remove(output.active)
@@ -549,7 +576,7 @@ def build_output(projects, logs):
     red_fill = PatternFill("solid", fgColor="F4CCCC")
     blue_fill = PatternFill("solid", fgColor="CFE2F3")
     for row_idx in range(2, ws_summary.max_row + 1):
-        for col_idx in range(2, 14):
+        for col_idx in range(5, 17):
             cell = ws_summary.cell(row_idx, col_idx)
             number = to_number(cell.value)
             if number is not None and number > 21:
@@ -586,6 +613,8 @@ if "classification_map" not in st.session_state:
     st.session_state.classification_map = {}
 if "classification_counts" not in st.session_state:
     st.session_state.classification_counts = {}
+if "classification_review" not in st.session_state:
+    st.session_state.classification_review = {}
 if "analysis_logs" not in st.session_state:
     st.session_state.analysis_logs = []
 
@@ -621,34 +650,41 @@ if uploaded_files:
         st.session_state.classification_counts = {
             key: item["count"] for key, item in unique_values.items()
         }
+        classified = {
+            key: classify_record(item["value"]) for key, item in unique_values.items()
+        }
         st.session_state.classification_map = {
-            key: suggest_record_type(item["value"]) for key, item in unique_values.items()
+            key: result[0] for key, result in classified.items()
+        }
+        st.session_state.classification_review = {
+            key: result[1] for key, result in classified.items()
         }
         st.rerun()
 
 if st.session_state.projects_for_build is not None:
     projects = st.session_state.projects_for_build
     classification = st.session_state.classification_map
+    review_map = st.session_state.get("classification_review", {})
     st.subheader("Проверка распределения команды")
     st.caption(
-        "Каждое уникальное значение из поля «Сотрудник» показано один раз. "
-        "Выбранный тип применится ко всем совпадающим строкам во всех проектах."
+        "Автоматически распознанные ФИО и явные названия вакансий не выводятся. "
+        "Ниже — только нестандартные записи, которые требуют вашего решения."
     )
-    if not classification:
-        st.info("В загруженных проектах нет заполненных или пустых строк команды для классификации.")
+    review_items = [
+        (key, record_type) for key, record_type in classification.items()
+        if review_map.get(key, False)
+    ]
+    employee_count = sum(1 for value in classification.values() if value == "Сотрудник")
+    vacancy_count = sum(1 for value in classification.values() if value == "Вакансия")
+    st.caption(
+        f"Автоматически распределено: сотрудников — {employee_count}, "
+        f"вакансий — {vacancy_count}. На ручную проверку: {len(review_items)}."
+    )
+    if not review_items:
+        st.success("Все записи распознаны автоматически. Ручная проверка не требуется.")
     else:
-        filter_type = st.radio(
-            "Показать", ["Все", "Сотрудник", "Вакансия"], horizontal=True,
-            key="classification_filter"
-        )
-        counts = {
-            "Сотрудник": sum(1 for value in classification.values() if value == "Сотрудник"),
-            "Вакансия": sum(1 for value in classification.values() if value == "Вакансия"),
-        }
-        st.caption(f"Уникальных значений: {len(classification)} · Сотрудников: {counts['Сотрудник']} · Вакансий: {counts['Вакансия']}")
-        for index, (key, record_type) in enumerate(list(classification.items())):
-            if filter_type != "Все" and record_type != filter_type:
-                continue
+        st.warning("Проверьте только эти записи и выберите правильный тип.")
+        for index, (key, record_type) in enumerate(review_items):
             raw_value = next(
                 (clean(row[0]) for project in projects for row in project["team"]
                  if normalize_record(clean(row[0])) == key), None
@@ -657,10 +693,9 @@ if st.session_state.projects_for_build is not None:
             occurrence_count = st.session_state.classification_counts.get(key, 0)
             left, right = st.columns([4, 1.4])
             left.write(f"**{display_value}**  ·  {occurrence_count} строк(и)")
-            options = ["Вакансия"] if not key else ["Сотрудник", "Вакансия"]
             chosen = right.selectbox(
-                "Тип записи", options,
-                index=0 if record_type == "Сотрудник" and key else len(options) - 1,
+                "Тип записи", ["Сотрудник", "Вакансия"],
+                index=0 if record_type == "Сотрудник" else 1,
                 key=f"record_type_{index}_{key}"
             )
             classification[key] = chosen
@@ -671,6 +706,7 @@ if st.session_state.projects_for_build is not None:
             st.session_state.projects_for_build = None
             st.session_state.classification_map = {}
             st.session_state.classification_counts = {}
+            st.session_state.classification_review = {}
             st.session_state.analysis_logs = []
             st.rerun()
     with col2:
