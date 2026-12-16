@@ -1,5 +1,6 @@
 import io
 import math
+import hashlib
 import re
 import traceback
 from collections import defaultdict
@@ -35,13 +36,6 @@ if selected_count:
 else:
     st.warning("Сначала выберите один или несколько файлов .xlsx.")
 
-build_clicked = st.button(
-    "▶ Собрать бюджет",
-    type="primary",
-    use_container_width=True,
-    disabled=(selected_count == 0),
-)
-
 TITLE_SHEET = "Титульная"
 TEAM_SHEET = "Команда"
 PURCHASE_SHEET = "Закупки"
@@ -60,7 +54,7 @@ TEAM_HEADERS = [
     "Сотрудник", "Роль", "Доля ставки", "Рабочих дней в месяце",
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
     "Трудозатраты, месяцы", "Доля рабочего времени на проекте",
-    "Project_ID", "Filename", "Тип проекта", "Название проекта",
+    "Project_ID", "Filename", "Тип проекта", "Название проекта", "Тип записи",
 ]
 
 PURCHASE_HEADERS = [
@@ -125,33 +119,48 @@ def add_issue(logs, level, filename, project_id, sheet, cell, subject,
     ])
 
 
-def is_full_person_name(value):
-    """True only for a plain three-part personal name, not roles or notes."""
+def normalize_record(value):
+    """Нормализация текстового значения для сопоставления строк и ручной классификации."""
+    if value is None:
+        return ""
+    text = str(value).replace("ё", "е").casefold()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+VACANCY_MARKERS = {
+    "вакансия", "вакантно", "вакантная", "вакантный", "требуется",
+    "подбор", "студент", "стажер", "практикант", "сотрудник",
+    "лаборант", "техник", "инженер", "ассистент", "специалист",
+    "руководитель", "менеджер", "должность", "уборщик", "оператор",
+    "координатор", "администратор", "младший", "старший",
+}
+
+
+def looks_like_person_name(value):
+    """Эвристика для ФИО из двух/трёх слов и распространённых сокращённых форм."""
     if not isinstance(value, str):
         return False
-    text = re.sub(r"\\s+", " ", value.strip())
-    if not text:
+    text = re.sub(r"\s+", " ", value.strip())
+    if not text or re.search(r"[()\[\]{}0-9*/]", text):
         return False
-
-    # Notes, dates, brackets, vacancy labels and explanatory suffixes are not FIO.
-    if re.search(r"[()\\[\\]{}0-9*/]", text):
+    words = text.split()
+    if len(words) not in (2, 3):
         return False
-
-    words = text.split(" ")
-    if len(words) != 3:
+    if any(word.strip(".,;:").casefold().replace("ё", "е") in VACANCY_MARKERS for word in words):
         return False
+    token = r"(?:[А-Яа-яЁёA-Za-z]+(?:-[А-Яа-яЁёA-Za-z]+)*|[А-Яа-яЁёA-Za-z]\.)"
+    return all(re.fullmatch(token, word) for word in words)
 
-    role_words = {
-        "лаборант", "лаборанта", "лаборанты", "техник", "инженер",
-        "ассистент", "специалист", "руководитель", "менеджер",
-        "стажер", "стажёр", "вакансия", "вакантно", "должность",
-        "уборщик", "оператор", "координатор", "администратор",
-    }
-    if any(word.casefold().strip(".,;:") in role_words for word in words):
-        return False
 
-    # Each component must be a name-like alphabetic token (hyphenated names allowed).
-    return all(re.fullmatch(r"[А-Яа-яЁёA-Za-z]+(?:-[А-Яа-яЁёA-Za-z]+)*", word) for word in words)
+def suggest_record_type(value):
+    """Автоматическое предположение; все записи в итоге получают один из двух типов."""
+    normalized = normalize_record(value)
+    if not normalized:
+        return "Вакансия"
+    words = re.findall(r"[а-яёa-z]+", normalized)
+    if any(word in VACANCY_MARKERS for word in words):
+        return "Вакансия"
+    return "Сотрудник" if looks_like_person_name(str(value)) else "Вакансия"
 
 
 def has_user_data(values):
@@ -443,111 +452,53 @@ def build_output(projects, logs):
         team_rows.extend(project["team"])
         purchase_rows.extend(project["purchases"])
 
-    # Суммируем R по одинаковым полноценным ФИО между всеми загруженными проектами.
-    employee_totals = defaultdict(float)
-    employee_files = defaultdict(list)
-    employee_ids = defaultdict(list)
+    # Классификация передаётся из интерфейса и уже добавлена в последний столбец Команды.
+    # Формируем своды по подтверждённым типам.
+    employee_months = defaultdict(lambda: [0.0] * 12)
+    employee_names = {}
+    vacancy_rows = []
+
     for row in team_rows:
-        name, share = row[0], row[17]
-        if is_full_person_name(name) and isinstance(share, (int, float)):
-            key = re.sub(r"\s+", " ", name.strip()).casefold()
-            employee_totals[key] += share
-            employee_files[key].append(row[19])
-            employee_ids[key].append(row[18])
+        name = clean(row[0])
+        record_type = row[22] if len(row) > 22 else "Вакансия"
+        if record_type == "Сотрудник":
+            key = normalize_record(name)
+            if not key:
+                # Пустое поле ФИО не может быть сотрудником; оставляем в вакансиях.
+                record_type = "Вакансия"
+                row[22] = record_type
+            else:
+                employee_names.setdefault(key, name)
+                for month_idx, value in enumerate(row[4:16]):
+                    number = to_number(value)
+                    if number is not None:
+                        employee_months[key][month_idx] += number
+        if record_type == "Вакансия":
+            vacancy_rows.append([
+                name, row[1], row[2], row[3], *row[4:16],
+                sum(to_number(v) or 0.0 for v in row[4:16]),
+                row[18], row[19], row[20], row[21]
+            ])
 
-    for key, total in employee_totals.items():
-        if total > 1 + 1e-9:
-            name = next(row[0] for row in team_rows if is_full_person_name(row[0]) and
-                        re.sub(r"\s+", " ", row[0].strip()).casefold() == key)
-            files = ", ".join(dict.fromkeys(employee_files[key]))
-            ids = ", ".join(dict.fromkeys(str(x) for x in employee_ids[key] if x))
-            add_issue(logs, "Предупреждение", files, ids, TEAM_SHEET, "R",
-                      name, "Суммарная доля рабочего времени по проектам превышает 1.",
-                      total, total, "Уточнить распределение занятости сотрудника.")
+    team_summary_rows = []
+    for key, months in sorted(employee_months.items(), key=lambda item: employee_names[item[0]].casefold()):
+        team_summary_rows.append([employee_names[key], *months, sum(months)])
 
-    # Корректировка титула: полученные внутренние заказы уменьшают
-    # бюджет закупок и расходники проекта-исполнителя.
-    # Учитываем только категорию «Внутренние услуги» и заполненный столбец C.
-    project_by_id = {
-        str(project["project_id"]).strip().upper(): project
-        for project in projects
-        if project.get("project_id") is not None and str(project["project_id"]).strip()
-    }
-    received_internal_by_id = defaultdict(float)
-
-    for project in projects:
-        for purchase in project["purchases"]:
-            category = clean(purchase[1])
-            executor = clean(purchase[2])
-            amount = to_number(purchase[6])
-
-            if category != "Внутренние услуги" or executor is None or amount is None:
-                continue
-
-            executor_text = str(executor).strip()
-            executor_id = executor_text[:6].upper()
-
-            if not re.fullmatch(r"[A-ZА-ЯЁ0-9]{6}", executor_id):
-                add_issue(
-                    logs, "Предупреждение", project["filename"], project["project_id"],
-                    PURCHASE_SHEET, "C", purchase[3] or "Внутренние услуги",
-                    "Не удалось определить ID проекта-исполнителя по первым 6 символам.",
-                    executor, amount,
-                    "Проверить значение исполнителя в столбце C. Строка не включена в корректировку."
-                )
-                continue
-
-            if executor_id not in project_by_id:
-                add_issue(
-                    logs, "Предупреждение", project["filename"], project["project_id"],
-                    PURCHASE_SHEET, "C", purchase[3] or "Внутренние услуги",
-                    "Проект-исполнитель не найден среди загруженных проектов.",
-                    executor, amount,
-                    "Загрузить книгу проекта-исполнителя или проверить ID. Сумма не включена в корректировку."
-                )
-                continue
-
-            received_internal_by_id[executor_id] += amount
-
-    corrected_title_rows = []
-    for project, ordinary_row in zip(projects, title_rows):
-        project_id = project.get("project_id")
-        project_key = str(project_id).strip().upper() if project_id is not None else ""
-        received = received_internal_by_id.get(project_key, 0.0)
-
-        corrected_row = list(ordinary_row)
-        # H — бюджет закупок; N — расходники.
-        corrected_row[7] = (to_number(corrected_row[7]) or 0.0) - received
-        corrected_row[13] = (to_number(corrected_row[13]) or 0.0) - received
-        corrected_title_rows.append(corrected_row)
-
-        if received:
-            if corrected_row[13] < 0:
-                add_issue(
-                    logs, "Предупреждение", project["filename"], project_id,
-                    "Титул с корректировкой", "N",
-                    project.get("project_name") or project_id,
-                    "Полученные внутренние заказы превышают бюджет расходников.",
-                    received, corrected_row[13],
-                    "Отрицательное значение сохранено по согласованному правилу; проверить план расходников."
-                )
-            if corrected_row[7] < 0:
-                add_issue(
-                    logs, "Предупреждение", project["filename"], project_id,
-                    "Титул с корректировкой", "H",
-                    project.get("project_name") or project_id,
-                    "После вычитания внутренних заказов бюджет закупок стал отрицательным.",
-                    received, corrected_row[7],
-                    "Отрицательное значение сохранено по согласованному правилу; проверить бюджет проекта."
-                )
+    vacancy_headers = [
+        "Вакансия / запись", "Роль", "Доля ставки", "Рабочих дней в месяце",
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        "Итого за год", "Project_ID", "Filename", "Тип проекта", "Название проекта"
+    ]
+    team_summary_headers = ["ФИО", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "Итого за год"]
 
     output = Workbook()
     output.remove(output.active)
 
     sheets = [
         ("Титульные", TITLE_HEADERS, title_rows),
-        ("Титул с корректировкой", TITLE_HEADERS, corrected_title_rows),
         ("Команда", TEAM_HEADERS, team_rows),
+        ("Свод команды", team_summary_headers, team_summary_rows),
+        ("Свод вакансий", vacancy_headers, vacancy_rows),
         ("Закупки", PURCHASE_HEADERS, purchase_rows),
         ("Журнал ошибок", LOG_HEADERS, logs),
     ]
@@ -572,6 +523,19 @@ def build_output(projects, logs):
             ]
             ws.column_dimensions[letter].width = min(42, max(12, max(sample, default=12) + 2))
 
+    # Мягкая подсветка месячной загрузки команды: >21 — красный, <21 — синий.
+    ws_summary = output["Свод команды"]
+    red_fill = PatternFill("solid", fgColor="F4CCCC")
+    blue_fill = PatternFill("solid", fgColor="CFE2F3")
+    for row_idx in range(2, ws_summary.max_row + 1):
+        for col_idx in range(2, 14):
+            cell = ws_summary.cell(row_idx, col_idx)
+            number = to_number(cell.value)
+            if number is not None and number > 21:
+                cell.fill = red_fill
+            elif number is not None and number < 21:
+                cell.fill = blue_fill
+
     if not logs:
         ws = output["Журнал ошибок"]
         ws.append(["Нет ошибок", None, None, None, None, None,
@@ -584,14 +548,31 @@ def build_output(projects, logs):
 
 # -------------------- ИНТЕРФЕЙС --------------------
 
-if build_clicked and uploaded_files:
+current_upload_signature = tuple(
+    (uploaded.name, hashlib.md5(uploaded.getvalue()).hexdigest())
+    for uploaded in (uploaded_files or [])
+)
+if st.session_state.get("upload_signature") != current_upload_signature:
+    st.session_state.projects_for_build = None
+    st.session_state.classification_map = {}
+    st.session_state.analysis_logs = []
+    st.session_state.upload_signature = current_upload_signature
+
+if "projects_for_build" not in st.session_state:
+    st.session_state.projects_for_build = None
+if "classification_map" not in st.session_state:
+    st.session_state.classification_map = {}
+if "analysis_logs" not in st.session_state:
+    st.session_state.analysis_logs = []
+
+if uploaded_files:
+    if st.button("🔎 Проанализировать записи команды", type="primary", use_container_width=True):
         issues = []
         projects = []
         progress = st.progress(0)
         status = st.empty()
-
         for index, uploaded in enumerate(uploaded_files, start=1):
-            status.write(f"Обрабатывается {uploaded.name} ({index}/{len(uploaded_files)})")
+            status.write(f"Анализируется {uploaded.name} ({index}/{len(uploaded_files)})")
             try:
                 project = read_project(uploaded, issues)
                 if project is not None:
@@ -599,39 +580,103 @@ if build_clicked and uploaded_files:
             except Exception as exc:
                 add_issue(
                     issues, "Ошибка", uploaded.name, None, "Обработка файла", "-",
-                    "Непредвиденная ошибка", repr(exc), traceback.format_exc(),
-                    None, "Файл пропущен; остальные файлы продолжают обрабатываться."
+                    "Непредвиденная ошибка", repr(exc), traceback.format_exc(), None,
+                    "Файл пропущен; остальные файлы продолжают обрабатываться."
                 )
             progress.progress(index / len(uploaded_files))
+        st.session_state.projects_for_build = projects
+        st.session_state.analysis_logs = issues
+        unique_values = {}
+        for project in projects:
+            for row in project["team"]:
+                raw_name = clean(row[0])
+                key = normalize_record(raw_name)
+                if key not in unique_values:
+                    unique_values[key] = raw_name
+        st.session_state.classification_map = {
+            key: suggest_record_type(value) for key, value in unique_values.items()
+        }
+        st.rerun()
 
+if st.session_state.projects_for_build is not None:
+    projects = st.session_state.projects_for_build
+    classification = st.session_state.classification_map
+    st.subheader("Проверка распределения команды")
+    st.caption(
+        "Каждое уникальное значение из поля «Сотрудник» показано один раз. "
+        "Выбранный тип применится ко всем совпадающим строкам во всех проектах."
+    )
+    if not classification:
+        st.info("В загруженных проектах нет заполненных или пустых строк команды для классификации.")
+    else:
+        filter_type = st.radio(
+            "Показать", ["Все", "Сотрудник", "Вакансия"], horizontal=True,
+            key="classification_filter"
+        )
+        counts = {
+            "Сотрудник": sum(1 for value in classification.values() if value == "Сотрудник"),
+            "Вакансия": sum(1 for value in classification.values() if value == "Вакансия"),
+        }
+        st.caption(f"Уникальных значений: {len(classification)} · Сотрудников: {counts['Сотрудник']} · Вакансий: {counts['Вакансия']}")
+        for index, (key, record_type) in enumerate(list(classification.items())):
+            if filter_type != "Все" and record_type != filter_type:
+                continue
+            raw_value = next(
+                (clean(row[0]) for project in projects for row in project["team"]
+                 if normalize_record(clean(row[0])) == key), None
+            )
+            display_value = str(raw_value) if raw_value is not None else "(пустое значение ФИО)"
+            left, right = st.columns([4, 1.4])
+            left.write(display_value)
+            options = ["Вакансия"] if not key else ["Сотрудник", "Вакансия"]
+            chosen = right.selectbox(
+                "Тип записи", options,
+                index=0 if record_type == "Сотрудник" and key else len(options) - 1,
+                key=f"record_type_{index}_{key}"
+            )
+            classification[key] = chosen
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("↻ Сбросить анализ и загрузить заново", use_container_width=True):
+            st.session_state.projects_for_build = None
+            st.session_state.classification_map = {}
+            st.session_state.analysis_logs = []
+            st.rerun()
+    with col2:
+        build_confirmed = st.button(
+            "▶ Подтвердить классификацию и собрать Excel",
+            type="primary", use_container_width=True,
+            disabled=(len(projects) == 0)
+        )
+
+    if build_confirmed:
+        issues = list(st.session_state.analysis_logs)
+        for project in projects:
+            for row in project["team"]:
+                row.append(classification.get(normalize_record(clean(row[0])), "Вакансия"))
         try:
             excel_bytes = build_output(projects, issues)
             error_count = sum(1 for item in issues if item[0] == "Ошибка")
             warning_count = sum(1 for item in issues if item[0] == "Предупреждение")
-
-            st.success(f"Сборка завершена: обработано проектов {len(projects)} из {len(uploaded_files)}.")
+            st.success(f"Сборка завершена: обработано проектов {len(projects)}.")
             col1, col2, col3 = st.columns(3)
             col1.metric("Проектов", len(projects))
             col2.metric("Ошибок", error_count)
             col3.metric("Предупреждений", warning_count)
-
             st.download_button(
-                "⬇ Скачать итоговый Excel",
-                data=excel_bytes,
+                "⬇ Скачать итоговый Excel", data=excel_bytes,
                 file_name="Итоговая_сборка_бюджета.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
-
             if issues:
                 st.subheader("Журнал проверки")
-                st.dataframe(
-                    pd.DataFrame(issues, columns=LOG_HEADERS),
-                    use_container_width=True,
-                    hide_index=True
-                )
+                st.dataframe(pd.DataFrame(issues, columns=LOG_HEADERS), use_container_width=True, hide_index=True)
             else:
                 st.success("Ошибок и предупреждений не обнаружено.")
-        except Exception as exc:
+        except Exception:
             st.error("Не удалось сформировать итоговый Excel.")
             st.code(traceback.format_exc())
+else:
+    st.info("После загрузки файлов нажмите «Проанализировать записи команды», проверьте классификацию и запустите сборку.")
