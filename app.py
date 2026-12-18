@@ -15,34 +15,25 @@ from openpyxl.utils import get_column_letter
 st.set_page_config(page_title="Сборка бюджета", page_icon="📊", layout="wide")
 
 st.title("📊 Сборка бюджета")
-st.caption("Загрузка исходников → проверка → сборка единого Excel.")
+st.caption("Загрузка исходников (Excel + XML) → проверка → сборка единого Excel.")
 st.info(
     "Файл формируется даже при наличии ошибок. Проблемы и предупреждения "
     "попадут на отдельную вкладку «Журнал ошибок»."
 )
 
-# Загрузчик показывается сразу, до объявления обработчиков.
+# Общий uploader — теперь всё сразу
 uploaded_files = st.file_uploader(
-    "Загрузите Excel-файлы проектов",
-    type=["xlsx"],
+    "Загрузите файлы проектов",
+    type=["xlsx", "xml"],
     accept_multiple_files=True,
-    help="В каждом файле должны быть листы «Титульная», «Команда» и «Закупки»."
-)
-
-xml_files = st.file_uploader(
-    "Загрузите XML-файлы проектов (по желанию)",
-    type=["xml"],
-    accept_multiple_files=True,
-    help="XML должен содержать Project_ID, Type, Name, Leader, Sites, Publications, RID."
+    help="Для Excel: листы «Титульная», «Команда», «Закупки».\nДля XML: Project_ID, Type, Name, Leader, Sites, Publications, RID."
 )
 
 selected_count = len(uploaded_files) if uploaded_files else 0
-xml_count = len(xml_files) if xml_files else 0
-
 if selected_count:
-    st.success(f"Выбрано Excel-файлов: {selected_count}")
-if xml_count:
-    st.success(f"Выбрано XML-файлов: {xml_count}")
+    st.success(f"Выбрано файлов: {selected_count}")
+else:
+    st.warning("Сначала выберите один или несколько файлов .xlsx / .xml.")
 
 TITLE_SHEET = "Титульная"
 TEAM_SHEET = "Команда"
@@ -144,7 +135,7 @@ ROLE_MARKERS = {
     "студент", "студенты", "стажер", "стажерка", "практикант",
     "сотрудник", "сотрудники", "лаборант", "лаборанты", "техник",
     "инженер", "ассистент", "специалист", "руководитель", "менеджер",
-    "должость", "уборщик", "оператор", "координатор", "администратор",
+    "должность", "уборщик", "оператор", "координатор", "администратор",
     "исследователь", "аналитик", "эксперт", "консультант", "программист",
     "разработчик", "младший", "старший",
 }
@@ -203,6 +194,51 @@ def read_project(upload, logs):
     filename = upload.name
     file_bytes = upload.getvalue()
 
+    # --- Если это XML ---
+    if filename.lower().endswith('.xml'):
+        try:
+            import xmltodict
+            xml_dict = xmltodict.parse(file_bytes)
+        except Exception as exc:
+            add_issue(logs, "Ошибка", filename, None, "-", "-", "Открытие XML",
+                      "Не удалось разобрать XML.", repr(exc), None,
+                      "Проверьте корректность файла.")
+            return None
+
+        try:
+            project_id = clean(xml_dict.get("Project", {}).get("Project_ID") or "")
+            project_type = clean(xml_dict.get("Project", {}).get("Type"))
+            project_name = clean(xml_dict.get("Project", {}).get("Name"))
+            leader = clean(xml_dict.get("Project", {}).get("Leader"))
+            sites = clean(xml_dict.get("Project", {}).get("Sites"))
+            publications = clean(xml_dict.get("Project", {}).get("Publications"))
+            rid = clean(xml_dict.get("Project", {}).get("RID"))
+        except Exception as exc:
+            add_issue(logs, "Ошибка", filename, None, "-", "-", "Разбор XML",
+                      "Не удалось извлечь данные из XML.", None, None,
+                      "Проверьте структуру файла.")
+            return None
+
+        if not all([project_id, project_type, project_name]):
+            add_issue(logs, "Ошибка", filename, None, "-", "-", "Обязательные поля",
+                      "В XML отсутствует Project_ID, Тип или Название.", None, None,
+                      "XML должен содержать хотя бы эти три поля.")
+            return None
+
+        # Собираем данные для Титульной
+        title_values = [project_id, project_type, project_name, leader, sites, publications, rid]
+        project = {
+            "filename": filename,
+            "project_id": project_id,
+            "project_type": project_type,
+            "project_name": project_name,
+            "title": title_values,
+            "team": [],
+            "purchases": [],
+        }
+        return project
+
+    # --- Если это Excel ---
     try:
         workbook = load_workbook(io.BytesIO(file_bytes), data_only=False, read_only=False)
     except Exception as exc:
@@ -644,33 +680,6 @@ if uploaded_files:
             key: result[1] for key, result in classified.items()
         }
         st.rerun()
-
-# === НОВЫЙ БЛОК ДЛЯ XML ===
-if xml_files:
-    xml_issues = []
-    xml_records = []
-    for uploaded in xml_files:
-        record = read_xml(uploaded, xml_issues)
-        if record:
-            xml_records.append(record)
-    # Теперь объединяем XML с Excel-проектами
-    if xml_records and projects:  # projects уже объявлены выше
-        for xml_rec in xml_records:
-            for proj in projects:
-                if proj["project_id"] == xml_rec["project_id"]:
-                    # Обновляем данные из XML
-                    proj["project_type"] = xml_rec.get("project_type", proj["project_type"])
-                    proj["project_name"] = xml_rec.get("project_name", proj["project_name"])
-                    proj["title"][1] = proj["project_type"]
-                    proj["title"][2] = proj["project_name"]
-                    # Добавляем остальные поля в title
-                    proj["title"].extend([
-                        xml_rec.get("leader", ""),
-                        xml_rec.get("sites", ""),
-                        xml_rec.get("publications", ""),
-                        xml_rec.get("rid", "")
-                    ])
-                    break
 
 if st.session_state.projects_for_build is not None:
     projects = st.session_state.projects_for_build
