@@ -200,10 +200,14 @@ def has_user_data(values):
 
 # -------------------- ЧТЕНИЕ ИСХОДНОГО ФАЙЛА --------------------
 def repair_xlsx_styles(file_bytes):
-    """Исправляет известный некорректный border style='solid' во временной копии XLSX.
+    """Исправляет известные ошибки OOXML во временной копии XLSX.
 
-    В OOXML значение solid допустимо для заливки, но не для стиля границы.
-    Для границ заменяем его на thin, не изменяя исходный загруженный файл.
+    1. Некорректный style="solid" у границ в xl/styles.xml заменяется на thin.
+    2. Удаляется необязательный extLst из xl/workbook.xml, если он содержит
+       неизвестные/необъявленные namespace-префиксы (например, unk3:calcFeatures).
+       Это служебные метаданные Excel, не влияющие на листы и значения ячеек.
+
+    Исходный загруженный файл не изменяется.
     Возвращает (исправленные_байты, число_исправлений).
     """
     source = io.BytesIO(file_bytes)
@@ -212,24 +216,45 @@ def repair_xlsx_styles(file_bytes):
 
     source.seek(0)
     output = io.BytesIO()
-    replacements = 0
+    repaired_borders = 0
+    removed_extensions = 0
+    changed = False
+
     with zipfile.ZipFile(source, "r") as zin:
-        if "xl/styles.xml" not in zin.namelist():
-            return file_bytes, 0
         with zipfile.ZipFile(output, "w") as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
+
                 if item.filename == "xl/styles.xml":
                     styles_xml = data.decode("utf-8")
-                    styles_xml, replacements = re.subn(
-                        r'(<(?:[A-Za-z_][\w.-]*:)?(?:left|right|top|bottom|diagonal|vertical|horizontal)\b[^>]*\bstyle=[\"\'])solid([\"\'])',
+                    styles_xml, repaired_borders = re.subn(
+                        r'(<(?:[A-Za-z_][\w.-]*:)?(?:left|right|top|bottom|diagonal|vertical|horizontal)\b[^>]*\bstyle=["\'])solid(["\'])',
                         r"\1thin\2",
                         styles_xml,
                     )
-                    data = styles_xml.encode("utf-8")
+                    if repaired_borders:
+                        data = styles_xml.encode("utf-8")
+                        changed = True
+
+                elif item.filename == "xl/workbook.xml":
+                    workbook_xml = data.decode("utf-8")
+                    # Удаляем только необязательный блок расширений книги.
+                    # Он может содержать неизвестные namespace-префиксы,
+                    # из-за которых XML-парсер openpyxl прекращает чтение.
+                    workbook_xml, removed_extensions = re.subn(
+                        r"<(?:[A-Za-z_][\w.-]*:)?extLst\b[^>]*>.*?</(?:[A-Za-z_][\w.-]*:)?extLst\s*>",
+                        "",
+                        workbook_xml,
+                        flags=re.DOTALL,
+                    )
+                    if removed_extensions:
+                        data = workbook_xml.encode("utf-8")
+                        changed = True
+
                 zout.writestr(item, data)
 
-    return (output.getvalue(), replacements) if replacements else (file_bytes, 0)
+    total_repairs = repaired_borders + removed_extensions
+    return (output.getvalue(), total_repairs) if changed else (file_bytes, 0)
 
 
 def read_project(upload, logs):
@@ -239,15 +264,16 @@ def read_project(upload, logs):
     try:
         # Некоторые книги содержат некорректный OOXML: style="solid" у границ.
         # Исправляем только временную копию архива, исходный файл не меняется.
-        file_bytes, repaired_borders = repair_xlsx_styles(file_bytes)
-        if repaired_borders:
+        file_bytes, repair_count = repair_xlsx_styles(file_bytes)
+        if repair_count:
             add_issue(
-                logs, "Предупреждение", filename, None, "Стили Excel", "xl/styles.xml",
-                "Исправление оформления",
-                f"Исправлено некорректных стилей границ: {repaired_borders}. "
-                "Исходный файл не изменён; для чтения использована временная копия.",
-                "style=solid", "style=thin",
-                "При необходимости открыть файл в Excel и пересохранить его в формате .xlsx."
+                logs, "Предупреждение", filename, None, "Структура Excel", "OOXML",
+                "Совместимость формата",
+                f"Временная копия файла подготовлена для чтения. "
+                f"Исправлений/удалённых служебных блоков: {repair_count}.",
+                "Некорректный стиль границы и/или неизвестные расширения книги",
+                "Данные листов и значения ячеек сохранены; исходный файл не изменён.",
+                "Можно продолжать сборку. При необходимости пересохранить исходник в Excel."
             )
         # Формулы читаем как формулы: D/Q/R и G пересчитываем сами.
         workbook = load_workbook(io.BytesIO(file_bytes), data_only=False, read_only=False)
