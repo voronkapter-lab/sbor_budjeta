@@ -11,7 +11,6 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
-
 # -------------------- НАСТРОЙКИ --------------------
 st.set_page_config(page_title="Сборка бюджета", page_icon="📊", layout="wide")
 
@@ -30,11 +29,20 @@ uploaded_files = st.file_uploader(
     help="В каждом файле должны быть листы «Титульная», «Команда» и «Закупки»."
 )
 
+xml_files = st.file_uploader(
+    "Загрузите XML-файлы проектов (по желанию)",
+    type=["xml"],
+    accept_multiple_files=True,
+    help="XML должен содержать Project_ID, Type, Name, Leader, Sites, Publications, RID."
+)
+
 selected_count = len(uploaded_files) if uploaded_files else 0
+xml_count = len(xml_files) if xml_files else 0
+
 if selected_count:
-    st.success(f"Выбрано файлов: {selected_count}")
-else:
-    st.warning("Сначала выберите один или несколько файлов .xlsx.")
+    st.success(f"Выбрано Excel-файлов: {selected_count}")
+if xml_count:
+    st.success(f"Выбрано XML-файлов: {xml_count}")
 
 TITLE_SHEET = "Титульная"
 TEAM_SHEET = "Команда"
@@ -94,7 +102,6 @@ def clean(value):
         return value if value else None
     return value
 
-
 def to_number(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -109,7 +116,6 @@ def to_number(value):
             return None
     return None
 
-
 def add_issue(logs, level, filename, project_id, sheet, cell, subject,
               check, description, original=None, calculated=None,
               recommendation="Проверить исходный файл."):
@@ -120,7 +126,6 @@ def add_issue(logs, level, filename, project_id, sheet, cell, subject,
 
 
 def normalize_record(value):
-    """Нормализация текстового значения для сопоставления строк и ручной классификации."""
     if value is None:
         return ""
     text = str(value).replace("ё", "е").casefold()
@@ -139,7 +144,7 @@ ROLE_MARKERS = {
     "студент", "студенты", "стажер", "стажерка", "практикант",
     "сотрудник", "сотрудники", "лаборант", "лаборанты", "техник",
     "инженер", "ассистент", "специалист", "руководитель", "менеджер",
-    "должность", "уборщик", "оператор", "координатор", "администратор",
+    "должость", "уборщик", "оператор", "координатор", "администратор",
     "исследователь", "аналитик", "эксперт", "консультант", "программист",
     "разработчик", "младший", "старший",
 }
@@ -148,7 +153,6 @@ NAME_WORD_RE = re.compile(r"^[А-Яа-яЁёA-Za-z]+(?:[-'][А-Яа-яЁёA-Za-z
 INITIAL_RE = re.compile(r"^(?:[А-Яа-яЁёA-Za-z]\.?){1,3}$")
 
 def looks_like_person_name(value):
-    """Распознаёт распространённые ФИО: 2–3 слова, фамилия с инициалами."""
     if not isinstance(value, str):
         return False
     text = re.sub(r"\s+", " ", value.strip())
@@ -160,17 +164,14 @@ def looks_like_person_name(value):
     normalized_words = [w.strip(".,;:").casefold().replace("ё", "е") for w in words]
     if any(w in EXPLICIT_VACANCY_MARKERS or w in ROLE_MARKERS for w in normalized_words):
         return False
-    # Допускаем Иванов Иван, Иванов Иван Иванович, Иванов И.И., Иванов И.
     valid_tokens = [bool(NAME_WORD_RE.fullmatch(w) or INITIAL_RE.fullmatch(w)) for w in words]
     if not all(valid_tokens):
         return False
-    # Не считаем сочетание двух одиночных инициалов полноценной записью ФИО.
     if all(INITIAL_RE.fullmatch(w) for w in words):
         return False
     return True
 
 def classify_record(value):
-    """Возвращает предполагаемый тип и признак необходимости ручной проверки."""
     normalized = normalize_record(value)
     if not normalized:
         return "Вакансия", True
@@ -203,7 +204,6 @@ def read_project(upload, logs):
     file_bytes = upload.getvalue()
 
     try:
-        # Формулы читаем как формулы: D/Q/R и G пересчитываем сами.
         workbook = load_workbook(io.BytesIO(file_bytes), data_only=False, read_only=False)
     except Exception as exc:
         add_issue(logs, "Ошибка", filename, None, "-", "-", "Открытие файла",
@@ -219,8 +219,6 @@ def read_project(upload, logs):
     if missing:
         return None
 
-    # Титульная: используем только значения B1:B7. Названия строк A1:A7
-    # проверяем, но не используем как источник значений.
     title_ws = workbook[TITLE_SHEET]
     title_values = [clean(title_ws.cell(row, 2).value) for row in range(1, 8)]
     project_id = title_values[0]
@@ -253,8 +251,7 @@ def read_project(upload, logs):
         "purchases": [],
     }
 
-    # Команда: A:R. Строки с пользовательскими данными сохраняем,
-    # включая вакансии и текстовые пояснения.
+    # Команда
     team_ws = workbook[TEAM_SHEET]
     expected_team = [
         "Сотрудник", "Роль", "Доля ставки", "Рабочих дней в месяце",
@@ -289,8 +286,6 @@ def read_project(upload, logs):
             else:
                 numeric_days.append(number)
 
-        # Нечисловые значения (например, 4*) не трактуем как ноль:
-        # Q/R не рассчитываем, чтобы не выдавать неполный результат за точный.
         if unusual_cells:
             effort_months = None
             share = None
@@ -329,8 +324,7 @@ def read_project(upload, logs):
                       "Значение сохранено как есть; трудозатраты и доля по этой строке не рассчитаны.",
                       original, None, "Уточнить значение. После уточнения пересчитать Q и R.")
 
-    # Закупки: строго сохраняем согласованную структуру A:L.
-    # Дополнительные столбцы источника не подмешиваем в выходные 17 колонок.
+    # Закупки
     purchase_ws = workbook[PURCHASE_SHEET]
     expected_purchase = [
         "ОЦДИ", "Категория закупок", "Исполнители внутренних услуг",
@@ -387,8 +381,6 @@ def read_project(upload, logs):
                       f"F{row_num}", subject, "Количество отсутствует или не является числом.",
                       values[5], calculated_sum)
 
-        # В исходниках G обычно содержит формулу =Eстрока*Fстрока.
-        # Это ожидаемая формула, а не отсутствие суммы. Если там число — сверяем.
         if isinstance(source_sum_raw, str) and source_sum_raw.startswith("="):
             normalized_formula = source_sum_raw.replace("$", "").replace(" ", "").upper()
             expected_formula = f"=E{row_num}*F{row_num}".upper()
@@ -460,8 +452,6 @@ def build_output(projects, logs):
         travel = totals["Командировки"]
         equipment_ocdi = totals["Оборудование (ОЦДИ)"]
 
-        # В бюджет входят все рассчитанные суммы, кроме внутренних услуг,
-        # магазинчика и оборудования с ОЦДИ.
         budget = sum(
             amount for category, amount in totals.items()
             if category not in {"Внутренние услуги", "Магазинчик", "Оборудование (ОЦДИ)"}
@@ -477,9 +467,7 @@ def build_output(projects, logs):
         team_rows.extend(project["team"])
         purchase_rows.extend(project["purchases"])
 
-    # Своды сохраняют все исходные столбцы листа «Команда».
-    # Для сотрудников числовые показатели суммируются между проектами,
-    # текстовые поля объединяются через «; » без потери уникальных значений.
+    # Своды команды
     employee_groups = defaultdict(list)
     vacancy_rows = []
 
@@ -490,7 +478,7 @@ def build_output(projects, logs):
             key = normalize_record(name)
             if not key:
                 record_type = "Вакансия"
-                row[22] = record_type
+                row[22] = "Вакансия"
             else:
                 employee_groups[key].append(row)
         if record_type == "Вакансия":
@@ -515,18 +503,13 @@ def build_output(projects, logs):
         employee_groups.items(),
         key=lambda item: str(clean(item[1][0][0]) or "").casefold()
     ):
-        # Начинаем с полного набора исходных столбцов.
         summary = [None] * len(TEAM_HEADERS)
         summary[0] = clean(grouped_rows[0][0])
-        # Числовые показатели, включая месяцы и годовые трудозатраты,
-        # суммируются по всем проектам сотрудника.
         numeric_columns = [2, 3, *range(4, 16), 16, 17]
         for col_idx in numeric_columns:
             values = [to_number(r[col_idx]) for r in grouped_rows if col_idx < len(r)]
             valid = [v for v in values if v is not None]
             summary[col_idx] = sum(valid) if valid else None
-        # Все остальные исходные поля сохраняются: разные роли, проекты,
-        # файлы и названия проектов перечисляются через «; ».
         for col_idx in range(1, len(TEAM_HEADERS)):
             if col_idx in numeric_columns or col_idx == 0:
                 continue
@@ -571,7 +554,7 @@ def build_output(projects, logs):
             ]
             ws.column_dimensions[letter].width = min(42, max(12, max(sample, default=12) + 2))
 
-    # Мягкая подсветка месячной загрузки команды: >21 — красный, <21 — синий.
+    # Подсветка месячной загрузки
     ws_summary = output["Свод команды"]
     red_fill = PatternFill("solid", fgColor="F4CCCC")
     blue_fill = PatternFill("solid", fgColor="CFE2F3")
@@ -639,6 +622,7 @@ if uploaded_files:
             progress.progress(index / len(uploaded_files))
         st.session_state.projects_for_build = projects
         st.session_state.analysis_logs = issues
+
         unique_values = {}
         for project in projects:
             for row in project["team"]:
@@ -660,6 +644,33 @@ if uploaded_files:
             key: result[1] for key, result in classified.items()
         }
         st.rerun()
+
+# === НОВЫЙ БЛОК ДЛЯ XML ===
+if xml_files:
+    xml_issues = []
+    xml_records = []
+    for uploaded in xml_files:
+        record = read_xml(uploaded, xml_issues)
+        if record:
+            xml_records.append(record)
+    # Теперь объединяем XML с Excel-проектами
+    if xml_records and projects:  # projects уже объявлены выше
+        for xml_rec in xml_records:
+            for proj in projects:
+                if proj["project_id"] == xml_rec["project_id"]:
+                    # Обновляем данные из XML
+                    proj["project_type"] = xml_rec.get("project_type", proj["project_type"])
+                    proj["project_name"] = xml_rec.get("project_name", proj["project_name"])
+                    proj["title"][1] = proj["project_type"]
+                    proj["title"][2] = proj["project_name"]
+                    # Добавляем остальные поля в title
+                    proj["title"].extend([
+                        xml_rec.get("leader", ""),
+                        xml_rec.get("sites", ""),
+                        xml_rec.get("publications", ""),
+                        xml_rec.get("rid", "")
+                    ])
+                    break
 
 if st.session_state.projects_for_build is not None:
     projects = st.session_state.projects_for_build
