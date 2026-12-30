@@ -202,12 +202,9 @@ def has_user_data(values):
 def repair_xlsx_styles(file_bytes):
     """Исправляет известные ошибки OOXML во временной копии XLSX.
 
-    1. Некорректный style="solid" у границ в xl/styles.xml заменяется на thin.
-    2. Удаляется необязательный extLst из xl/workbook.xml, если он содержит
-       неизвестные/необъявленные namespace-префиксы (например, unk3:calcFeatures).
-       Это служебные метаданные Excel, не влияющие на листы и значения ячеек.
-
-    Исходный загруженный файл не изменяется.
+    Исправляет некорректные значения границ и цветов в styles.xml,
+    а также удаляет необязательный extLst из workbook.xml, если он содержит
+    неизвестные/необъявленные namespace-префиксы. Исходный файл не меняется.
     Возвращает (исправленные_байты, число_исправлений).
     """
     source = io.BytesIO(file_bytes)
@@ -216,8 +213,7 @@ def repair_xlsx_styles(file_bytes):
 
     source.seek(0)
     output = io.BytesIO()
-    repaired_borders = 0
-    removed_extensions = 0
+    repair_count = 0
     changed = False
 
     with zipfile.ZipFile(source, "r") as zin:
@@ -227,34 +223,37 @@ def repair_xlsx_styles(file_bytes):
 
                 if item.filename == "xl/styles.xml":
                     styles_xml = data.decode("utf-8")
-                    styles_xml, repaired_borders = re.subn(
+                    # Некорректный стиль границы, который openpyxl не принимает.
+                    styles_xml, n = re.subn(
                         r'(<(?:[A-Za-z_][\w.-]*:)?(?:left|right|top|bottom|diagonal|vertical|horizontal)\b[^>]*\bstyle=["\'])solid(["\'])',
-                        r"\1thin\2",
-                        styles_xml,
+                        r"\1thin\2", styles_xml,
                     )
-                    if repaired_borders:
+                    repair_count += n
+                    # rgb="none" не является допустимым RGB/ARGB-значением.
+                    # Удаляем только этот атрибут, оставляя элемент цвета и другие атрибуты.
+                    styles_xml, n = re.subn(
+                        r'(<(?:[A-Za-z_][\w.-]*:)?color\b[^>]*?)\s+rgb=["\']none["\']',
+                        r"\1", styles_xml, flags=re.IGNORECASE,
+                    )
+                    repair_count += n
+                    if n or repair_count:
                         data = styles_xml.encode("utf-8")
                         changed = True
 
                 elif item.filename == "xl/workbook.xml":
                     workbook_xml = data.decode("utf-8")
-                    # Удаляем только необязательный блок расширений книги.
-                    # Он может содержать неизвестные namespace-префиксы,
-                    # из-за которых XML-парсер openpyxl прекращает чтение.
-                    workbook_xml, removed_extensions = re.subn(
+                    workbook_xml, n = re.subn(
                         r"<(?:[A-Za-z_][\w.-]*:)?extLst\b[^>]*>.*?</(?:[A-Za-z_][\w.-]*:)?extLst\s*>",
-                        "",
-                        workbook_xml,
-                        flags=re.DOTALL,
+                        "", workbook_xml, flags=re.DOTALL,
                     )
-                    if removed_extensions:
+                    if n:
                         data = workbook_xml.encode("utf-8")
+                        repair_count += n
                         changed = True
 
                 zout.writestr(item, data)
 
-    total_repairs = repaired_borders + removed_extensions
-    return (output.getvalue(), total_repairs) if changed else (file_bytes, 0)
+    return (output.getvalue(), repair_count) if changed else (file_bytes, 0)
 
 
 def read_project(upload, logs):
